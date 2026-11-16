@@ -1,6 +1,6 @@
 id = "ritsu.sqltoy-navigator"
 name = "SqlToy Navigator"
-version = "0.1.0"
+version = "0.1.1"
 description = "Jumps between Java sqlId strings (SqlToyLazyDao.findBySql & friends) and their XML <sql id> definitions in *.sql.xml files: Go to Definition, gutter arrows, sqlId completion, and an error when a referenced sqlId does not exist."
 authors = ["Ritsu"]
 license = "Apache-2.0"

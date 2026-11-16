@@ -24,7 +24,6 @@ const KEY_PREFIX: &str = "sqltoy#";
 const CACHE_TTL: Duration = Duration::from_secs(30);
 /// Upper bounds for host text searches (kept well under indexer/provider limits).
 const MAX_XML_HITS: u32 = 64;
-const MAX_JAVA_HITS: u32 = 4000;
 const MAX_COMPLETIONS: u32 = 500;
 
 fn range_of(text: &str, start: usize, end: usize) -> Range {
@@ -175,7 +174,7 @@ pub fn parse_java(text: &str) -> Vec<SqlIdRef> {
             && (i == 0 || ident_byte(bytes[i - 1]))
             && bytes.get(i + needle.len()).is_some_and(|&c| c == b'(')
         {
-            let mut j = i + needle.len();
+            let j = i + needle.len();
             // j now points at '('
             let mut k = j + 1;
             // Scan arguments for the first string literal.
@@ -298,8 +297,6 @@ fn sql_def_query(id: &str) -> TextQuery {
 pub struct Navigator {
     /// project root → sqlId → (when looked up, its XML definition, if any).
     def_index: BTreeMap<String, BTreeMap<String, (Instant, Option<Location>)>>,
-    /// project root → (when looked up, id → Java use site for every `BySql` call).
-    uses_index: BTreeMap<String, (Instant, Vec<(String, Location)>)>,
     /// project root → sqlId → (when looked up, whether a definition exists).
     exists_index: BTreeMap<String, BTreeMap<String, (Instant, bool)>>,
     /// file path → sqlId references discovered during indexing (avoids search_text in line_markers).
@@ -339,49 +336,6 @@ impl Navigator {
         hit
     }
 
-    /// Every Java `…BySql("…")` use site in the project, one host search
-    /// (cached per project). The location covers the match; the id is parsed
-    /// back out of the matching line.
-    fn java_uses(&mut self, project: &Project) -> Vec<(String, Location)> {
-        let Ok(root) = project.root() else {
-            host::log(LogLevel::Warn, "sqltoy-navigator: java_uses project.root() failed");
-            return Vec::new();
-        };
-        if let Some((at, uses)) = self.uses_index.get(&root)
-            && at.elapsed() < CACHE_TTL
-        {
-            host::log(LogLevel::Info, &format!("sqltoy-navigator: java_uses cache hit → {} uses", uses.len()));
-            return uses.clone();
-        }
-        host::log(LogLevel::Info, "sqltoy-navigator: java_uses cache miss, searching...");
-        let query = TextQuery {
-            pattern: r#"BySql\(\s*["'][^"']+["']"#.to_owned(),
-            regex: true,
-            case_sensitive: true,
-            include: vec!["**/*.java".into()],
-            ..Default::default()
-        };
-        let mut uses = Vec::new();
-        match project.search_text(&query, MAX_JAVA_HITS) {
-            Ok(found) => {
-                host::log(
-                    LogLevel::Info,
-                    &format!(
-                        "sqltoy-navigator: java uses search → {} matches (limit_hit: {})",
-                        found.matches.len(),
-                        found.limit_hit
-                    ),
-                );
-                for m in found.matches {
-                    let Some(id) = extract_by_sql_id(&m.line) else { continue };
-                    uses.push((id, m.location.clone()));
-                }
-            }
-            Err(e) => host::log(LogLevel::Warn, &format!("sqltoy-navigator: java uses search failed: {e:?}")),
-        }
-        self.uses_index.insert(root, (Instant::now(), uses.clone()));
-        uses
-    }
 
     /// Whether `id` has an XML definition (cached per project).
     fn def_exists(&mut self, project: &Project, id: &str) -> bool {
@@ -407,10 +361,20 @@ impl Navigator {
             .flatten()
     }
 
-    /// The typed text before the caret inside a `…BySql("…` call: the prefix
-    /// of the string literal still being typed (no closing quote yet).
+    /// The typed text before the caret inside a `…BySql("…"` call: the prefix
+    /// of the sqlId string under the caret, whether the literal is still open
+    /// (mid-typing) or already closed.
     fn typed_in_call(doc: &Document, at: Position) -> Option<String> {
         let cursor = offset(&doc.text, at)?;
+        // Closed literal: the caret sits inside an already-quoted sqlId.
+        if let Some(r) = parse_java(&doc.text)
+            .into_iter()
+            .find(|r| contains(r.range, at))
+        {
+            let start = offset(&doc.text, r.range.start)?;
+            return Some(doc.text[start..cursor].to_owned());
+        }
+        // Open literal: the call is still being typed, no closing quote yet.
         let refs = parse_java_open(&doc.text, cursor);
         let r = refs.into_iter().find(|r| offset(&doc.text, r.range.start).is_some_and(|s| s <= cursor))?;
         let start = offset(&doc.text, r.range.start)?;
@@ -449,7 +413,7 @@ fn parse_java_open(text: &str, _cursor: usize) -> Vec<SqlIdRef> {
             && (i == 0 || ident_byte(bytes[i - 1]))
             && bytes.get(i + needle.len()).is_some_and(|&c| c == b'(')
         {
-            let mut j = i + needle.len();
+            let j = i + needle.len();
             let mut k = j + 1;
             let mut found: Option<(usize, usize, bool)> = None;
             let mut depth = 1;
@@ -547,37 +511,11 @@ fn module_java_glob(path: &str) -> String {
 fn extract_by_sql_id(line: &str) -> Option<String> {
     let i = line.find("BySql(")? + "BySql(".len();
     let rest = &line[i..];
-    let start = rest.find(|c| c == '"' || c == '\'')? + 1;
+    let start = rest.find(['"', '\''])? + 1;
     let rest = &rest[start..];
-    let end = rest.find(|c| c == '"' || c == '\'')?;
+    let end = rest.find(['"', '\''])?;
     let id = &rest[..end];
     (!id.is_empty()).then(|| id.to_owned())
-}
-
-fn extract_id_from_match(line: &str) -> Option<String> {
-    // Find the first quoted string in the line.
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            let start = i + 1;
-            let mut e = start;
-            while e < bytes.len() && bytes[e] != quote {
-                e += 1;
-            }
-            if e < bytes.len() {
-                let id = &line[start..e];
-                if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
-                    return Some(id.to_owned());
-                }
-                i = e + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 impl DocumentIndexer for Navigator {
@@ -591,14 +529,13 @@ impl DocumentIndexer for Navigator {
             let refs: Vec<(String, Location)> = parse_java(&doc.text)
                 .into_iter()
                 .map(|r| {
-                    let key = format!("{KEY_PREFIX}{}", r.name);
-                    let loc = Location { path: doc.path.clone(), range: r.range.clone() };
+                    let loc = Location { path: doc.path.clone(), range: r.range };
                     (r.name, loc)
                 })
                 .collect();
             for (name, loc) in &refs {
                 let key = format!("{KEY_PREFIX}{}", name);
-                edges.references.push(Anchor { key, range: loc.range.clone() });
+                edges.references.push(Anchor { key, range: loc.range });
             }
             let count = refs.len();
             if !refs.is_empty() {
@@ -646,10 +583,12 @@ impl Providers for Navigator {
         if doc.path.ends_with(".sql.xml") && doc.text.contains("<sqltoy") {
             let defs = parse_xml(&doc.text).defs;
             let Some(d) = defs.iter().find(|d| contains(d.range, at)) else { return Vec::new() };
-            // Module first (fast), then project-wide as a fallback.
+            // Module first (fast), then project-wide as a fallback. The
+            // pattern anchors on a `…BySql(` call so unrelated string
+            // literals with the same text never match.
             for include in [vec![module_java_glob(&doc.path)], vec!["**/*.java".to_owned()]] {
                 let query = TextQuery {
-                    pattern: format!(r#"["']{}["']"#, regex_escape(&d.name)),
+                    pattern: format!(r#"BySql\(\s*["']{}["']"#, regex_escape(&d.name)),
                     regex: true,
                     case_sensitive: true,
                     include,
@@ -670,7 +609,8 @@ impl Providers for Navigator {
     /// Gutter arrows: on a Java reference, to its XML definition; on an XML
     /// `<sql id>` line, to a Java use site.
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
-        let Some(project) = project_of(&doc.path) else { return Vec::new() };
+        // No host access here anymore: XML markers come from the indexer's
+        // java_refs cache; nothing needs the project on this path.
         host::log(
             LogLevel::Info,
             &format!(
@@ -689,34 +629,21 @@ impl Providers for Navigator {
                 LogLevel::Info,
                 &format!("sqltoy-navigator: XML markers for {} → {} defs", doc.path, defs.len()),
             );
-            // One scoped search for all ids of this file; the module scope keeps
-            // it inside the 500 ms provider budget.
-            for include in [vec![module_java_glob(&doc.path)], vec!["**/*.java".to_owned()]] {
-                if !out.is_empty() {
-                    break;
-                }
-                let ids: Vec<String> = defs.iter().map(|d| regex_escape(&d.name)).collect();
-                if ids.is_empty() {
-                    break;
-                }
-                let query = TextQuery {
-                    pattern: format!(r#"["']({})["']"#, ids.join("|")),
-                    regex: true,
-                    case_sensitive: true,
-                    include,
-                    ..Default::default()
-                };
-                let Ok(found) = project.search_text(&query, 200) else { continue };
-                for m in found.matches {
-                    let Some(id) = extract_id_from_match(&m.line) else { continue };
-                    if let Some(d) = defs.iter().find(|d| d.name == id)
-                        && !out.iter().any(|x: &LineMarker| x.line == d.range.start.line)
+            // Look up use sites from the refs the indexer already collected
+            // (java_refs), not a project-wide text search: one 66-id regex
+            // over ~11 000 files blew the 500 ms edit-path budget and the
+            // whole plugin was restarted as "crashed". The cached refs are
+            // exactly the `…BySql("id")` call sites the search would find.
+            for (_file, refs) in &self.java_refs {
+                for (id, loc) in refs {
+                    if let Some(d) = defs.iter().find(|d| d.name == *id)
+                        && !out.iter().any(|x| x.line == d.range.start.line)
                     {
                         out.push(LineMarker {
                             line: d.range.start.line,
                             icon: Some("implemented".into()),
                             tooltip: format!("Go to a SqlToy call using \"{}\"", id),
-                            target: Some(m.location.clone()),
+                            target: Some(loc.clone()),
                         });
                     }
                 }
@@ -765,9 +692,9 @@ impl Providers for Navigator {
 fn extract_xml_id(line: &str) -> Option<String> {
     let i = line.find("id=")? + 3;
     let rest = &line[i..];
-    let start = rest.find(|c| c == '"' || c == '\'')? + 1;
+    let start = rest.find(['"', '\''])? + 1;
     let rest = &rest[start..];
-    let end = rest.find(|c| c == '"' || c == '\'')?;
+    let end = rest.find(['"', '\''])?;
     let id = &rest[..end];
     (!id.is_empty()).then(|| id.to_owned())
 }
@@ -879,7 +806,8 @@ impl Navigator {
                 return Err(Error::Failed("The caret is not on a <sql id> attribute".into()));
             };
             let query = TextQuery {
-                pattern: format!(r#"["']{}["']"#, regex_escape(&d.name)),
+                // Anchored on `BySql(` so only real DAO calls match.
+                pattern: format!(r#"BySql\(\s*["']{}["']"#, regex_escape(&d.name)),
                 regex: true,
                 case_sensitive: true,
                 include: vec![module_java_glob(&doc.path)],
@@ -889,12 +817,12 @@ impl Navigator {
             let mut hits: Vec<_> = found
                 .matches
                 .into_iter()
-                .filter(|m| extract_id_from_match(&m.line).as_deref() == Some(d.name.as_str()))
+                .filter(|m| extract_by_sql_id(&m.line).as_deref() == Some(d.name.as_str()))
                 .collect();
             // Fall back to a project-wide search when the module has no hits.
             if hits.is_empty() {
                 let query = TextQuery {
-                    pattern: format!(r#"["']{}["']"#, regex_escape(&d.name)),
+                    pattern: format!(r#"BySql\(\s*["']{}["']"#, regex_escape(&d.name)),
                     regex: true,
                     case_sensitive: true,
                     include: vec!["**/*.java".into()],
@@ -904,7 +832,7 @@ impl Navigator {
                     hits = found
                         .matches
                         .into_iter()
-                        .filter(|m| extract_id_from_match(&m.line).as_deref() == Some(d.name.as_str()))
+                        .filter(|m| extract_by_sql_id(&m.line).as_deref() == Some(d.name.as_str()))
                         .collect();
                 }
             }
@@ -1028,5 +956,93 @@ mod tests {
         );
         assert_eq!(extract_xml_id("    <sql id=\"app_order_list\">"), Some("app_order_list".into()));
         assert_eq!(extract_xml_id("    <value>no id here</value>"), None);
+    }
+
+    #[test]
+    fn parse_java_handles_multi_arg_calls() {
+        let text = r#"sqlToyLazyDao.findPageBySql(pageModel, "app_order_list", param);"#;
+        let refs = parse_java(text);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "app_order_list");
+    }
+
+    #[test]
+    fn parse_java_skips_strings_and_comments() {
+        let text = r#"
+            String s = "findBySql(\"in_string\")";
+            // findBySql("in_comment")
+            sqlToyLazyDao.findBySql("real_id", param);
+        "#;
+        let refs = parse_java(text);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "real_id");
+    }
+
+    #[test]
+    fn parse_java_open_finds_unclosed_string() {
+        let text = r#"sqlToyLazyDao.findBySql("app_"#;
+        let refs = parse_java_open(text, text.len());
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "app_");
+    }
+
+    #[test]
+    fn typed_in_call_works_on_closed_and_open_literals() {
+        // Closed literal, caret inside the id: returns the typed prefix.
+        let text = "sqlToyLazyDao.findBySql(\"app_order_list\", param);";
+        let at = text.find("app_order_list").unwrap() + 3; // inside "app"
+        let doc = Document {
+            path: "/p/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: text.into(),
+        };
+        let pos = position(text, at);
+        assert_eq!(Navigator::typed_in_call(&doc, pos), Some("app".into()));
+
+        // Open literal, caret at the end of the id being typed.
+        let text = "sqlToyLazyDao.findBySql(\"app_";
+        let doc = Document {
+            path: "/p/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: text.into(),
+        };
+        let pos = position(text, text.len());
+        assert_eq!(Navigator::typed_in_call(&doc, pos), Some("app_".into()));
+    }
+
+    #[test]
+    fn extract_by_sql_id_ignores_unrelated_strings() {
+        assert_eq!(extract_by_sql_id("String s = \"app_order_list\";"), None);
+        assert_eq!(
+            extract_by_sql_id("sqlToyLazyDao.findBySql(\"app_order_list\", p);"),
+            Some("app_order_list".into())
+        );
+    }
+
+    #[test]
+    fn line_markers_serve_xml_from_indexer_cache_without_search() {
+        // host::log needs a mock host installed even though nothing else does.
+        let _mock = MockHost::install();
+        // The indexer has seen the Java file (java_refs filled)…
+        let mut nav = Navigator::default();
+        nav.index(&IndexDoc { path: "/p/OrderService.java".into(), text: JAVA.into(), symbols: vec![] });
+
+        // …so line_markers on the XML side answers from that cache: no host
+        // project, no search — the search variant blew the 500 ms edit-path
+        // budget on large projects and restarted the plugin as "crashed".
+        let doc = Document {
+            path: "/p/com/acme/sqltoy-order.sql.xml".into(),
+            language: "xml".into(),
+            version: 0,
+            text: XML.into(),
+        };
+        let markers = nav.line_markers(&doc);
+        // `app_order_list` is used in JAVA; the marker targets the Java line.
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].line, parse_xml(XML).defs[0].range.start.line);
+        let target = markers[0].target.as_ref().unwrap();
+        assert_eq!(target.path, "/p/OrderService.java");
     }
 }
