@@ -212,13 +212,16 @@ pub fn parse_java(text: &str) -> Vec<SqlIdRef> {
                     }
                     break;
                 } else {
-                    // Skip non-string argument: advance until comma or matching paren.
+                    // Skip a non-string argument: advance until the comma at
+                    // this argument's own nesting level (parens, braces and
+                    // brackets all nest — e.g. `new String[]{ "a", "b" }`) or
+                    // the call's closing paren.
                     let mut arg_depth = 0;
                     while k < bytes.len() {
                         let ch = bytes[k];
-                        if ch == b'(' {
+                        if ch == b'(' || ch == b'{' || ch == b'[' {
                             arg_depth += 1;
-                        } else if ch == b')' {
+                        } else if ch == b')' || ch == b'}' || ch == b']' {
                             if arg_depth == 0 {
                                 break;
                             }
@@ -447,12 +450,16 @@ fn parse_java_open(text: &str, _cursor: usize) -> Vec<SqlIdRef> {
                     found = Some((start, e, closed));
                     break;
                 } else {
+                    // Skip a non-string argument: advance until the comma at
+                    // this argument's own nesting level (parens, braces and
+                    // brackets all nest — e.g. `new String[]{ "a", "b" }`) or
+                    // the call's closing paren.
                     let mut arg_depth = 0;
                     while k < bytes.len() {
                         let ch = bytes[k];
-                        if ch == b'(' {
+                        if ch == b'(' || ch == b'{' || ch == b'[' {
                             arg_depth += 1;
-                        } else if ch == b')' {
+                        } else if ch == b')' || ch == b'}' || ch == b']' {
                             if arg_depth == 0 {
                                 break;
                             }
@@ -1044,5 +1051,21 @@ mod tests {
         assert_eq!(markers[0].line, parse_xml(XML).defs[0].range.start.line);
         let target = markers[0].target.as_ref().unwrap();
         assert_eq!(target.path, "/p/OrderService.java");
+    }
+
+    #[test]
+    fn skips_array_literals_when_first_arg_is_a_variable() {
+        // sqlId comes in via a variable; the array initializer's string
+        // elements must not be mistaken for the sqlId (this used to warn on
+        // "loginTime").
+        let text = "executeSql(passwdErrSql, new String[] { \"username\", \"loginTime\" }, new Object[] { username, new Date() });";
+        let refs = parse_java(text);
+        assert!(refs.is_empty());
+
+        // Same shape still resolves a literal sqlId that follows the array.
+        let text = "findBySql(\"app_order_list\", new String[] { \"username\" });";
+        let refs = parse_java(text);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "app_order_list");
     }
 }
