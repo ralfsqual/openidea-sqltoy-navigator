@@ -274,6 +274,12 @@ fn regex_escape(s: &str) -> String {
         .collect()
 }
 
+/// The build module a path belongs to: the part before `src/` in a Maven or
+/// Gradle layout (`z-module/src/main/…`); `None` for a flat layout.
+fn module_key(path: &str) -> Option<&str> {
+    path.find("/src/").or_else(|| path.find("\\src\\")).map(|i| &path[..i])
+}
+
 fn project_of(path: &str) -> Option<Project> {
     host::projects()
         .ok()?
@@ -364,10 +370,11 @@ impl Navigator {
             .flatten()
     }
 
-    /// The typed text before the caret inside a `…BySql("…"` call: the prefix
-    /// of the sqlId string under the caret, whether the literal is still open
-    /// (mid-typing) or already closed.
-    fn typed_in_call(doc: &Document, at: Position) -> Option<String> {
+    /// The typed text before the caret inside a `…BySql("…"` call and where a
+    /// completion must stop replacing: the end of the whole sqlId when the
+    /// literal is already closed (the caret may sit mid-id), the caret itself
+    /// while the literal is still open.
+    fn typed_in_call(doc: &Document, at: Position) -> Option<(String, Position)> {
         let cursor = offset(&doc.text, at)?;
         // Closed literal: the caret sits inside an already-quoted sqlId.
         if let Some(r) = parse_java(&doc.text)
@@ -375,7 +382,7 @@ impl Navigator {
             .find(|r| contains(r.range, at))
         {
             let start = offset(&doc.text, r.range.start)?;
-            return Some(doc.text[start..cursor].to_owned());
+            return Some((doc.text[start..cursor].to_owned(), r.range.end));
         }
         // Open literal: the call is still being typed, no closing quote yet.
         let refs = parse_java_open(&doc.text, cursor);
@@ -384,8 +391,31 @@ impl Navigator {
         if cursor < start {
             return None;
         }
-        Some(doc.text[start..cursor].to_owned())
+        Some((doc.text[start..cursor].to_owned(), at))
     }
+
+    /// The first cached Java use site of `id`, preferring call sites in the
+    /// same module and project as `doc_path`: multi-module apps repeat local
+    /// sqlIds, and an arrow must not jump to another module's caller.
+    fn cached_ref(&self, doc_path: &str, root: Option<&str>, id: &str) -> Option<Location> {
+        let module = module_key(doc_path);
+        let mut same_project = None;
+        let mut anywhere = None;
+        for (file, refs) in &self.java_refs {
+            let Some(loc) = refs.iter().find(|(name, _)| name == id).map(|(_, loc)| loc) else { continue };
+            // A module key is the path up to `src/`, so an equal key already
+            // means the same project — no host lookup needed for this rank.
+            if module.is_some() && module_key(file) == module {
+                return Some(loc.clone());
+            }
+            if root.is_some_and(|r| file.starts_with(r)) {
+                same_project.get_or_insert_with(|| loc.clone());
+            }
+            anywhere.get_or_insert_with(|| loc.clone());
+        }
+        same_project.or(anywhere)
+    }
+
 }
 
 /// Like [`parse_java`], but also reports the still-unclosed string literal of
@@ -641,20 +671,20 @@ impl Providers for Navigator {
             // over ~11 000 files blew the 500 ms edit-path budget and the
             // whole plugin was restarted as "crashed". The cached refs are
             // exactly the `…BySql("id")` call sites the search would find.
-            for (_file, refs) in &self.java_refs {
-                for (id, loc) in refs {
-                    if let Some(d) = defs.iter().find(|d| d.name == *id)
-                        && !out.iter().any(|x| x.line == d.range.start.line)
-                    {
-                        out.push(LineMarker {
-                            line: d.range.start.line,
-                            icon: Some("implemented".into()),
-                            tooltip: format!("Go to a SqlToy call using \"{}\"", id),
-                            target: Some(loc.clone()),
-                        });
-                    }
+            let root = project_of(&doc.path).and_then(|p| p.root().ok());
+            for d in &defs {
+                let Some(loc) = self.cached_ref(&doc.path, root.as_deref(), &d.name) else { continue };
+                if out.iter().any(|x| x.line == d.range.start.line) {
+                    continue;
                 }
+                out.push(LineMarker {
+                    line: d.range.start.line,
+                    icon: Some("implemented".into()),
+                    tooltip: format!("Go to a SqlToy call using \"{}\"", d.name),
+                    target: Some(loc),
+                });
             }
+
             host::log(LogLevel::Info, &format!("sqltoy-navigator: returning {} markers for {}", out.len(), doc.path));
         }
         out.sort_by_key(|m| m.line);
@@ -667,7 +697,7 @@ impl Providers for Navigator {
         if !doc.language.eq_ignore_ascii_case("java") {
             return Vec::new();
         }
-        let Some(typed) = Self::typed_in_call(doc, at) else { return Vec::new() };
+        let Some((typed, replace_end)) = Self::typed_in_call(doc, at) else { return Vec::new() };
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         let query = TextQuery {
             pattern: r#"<sql\s+id\s*=\s*["'][^"']+["']"#.to_owned(),
@@ -688,7 +718,7 @@ impl Providers for Navigator {
         let start = Position::new(at.line, at.character - typed.encode_utf16().count() as u32);
         ids.into_iter()
             .map(|id| CompletionItem {
-                replace: Some(Range::new(start, at)),
+                replace: Some(Range::new(start, replace_end)),
                 ..CompletionItem::new(&id, CompletionKind::Value)
             })
             .collect()
@@ -886,6 +916,7 @@ mod tests {
     use super::*;
     use openidea_plugin::indexing::Document as IndexDoc;
     use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{TextMatch, TextSearch};
 
     const XML: &str = concat!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
@@ -1005,7 +1036,12 @@ mod tests {
             text: text.into(),
         };
         let pos = position(text, at);
-        assert_eq!(Navigator::typed_in_call(&doc, pos), Some("app".into()));
+        // The completion must replace the whole id, not only the prefix typed.
+        let id_end = text.find("app_order_list").unwrap() + "app_order_list".len();
+        assert_eq!(
+            Navigator::typed_in_call(&doc, pos),
+            Some(("app".into(), position(text, id_end)))
+        );
 
         // Open literal, caret at the end of the id being typed.
         let text = "sqlToyLazyDao.findBySql(\"app_";
@@ -1016,7 +1052,62 @@ mod tests {
             text: text.into(),
         };
         let pos = position(text, text.len());
-        assert_eq!(Navigator::typed_in_call(&doc, pos), Some("app_".into()));
+        assert_eq!(
+            Navigator::typed_in_call(&doc, pos),
+            Some(("app_".into(), pos))
+        );
+    }
+
+    #[test]
+    fn completion_replaces_the_whole_closed_sql_id() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.on_search(|_, _| {
+            Ok(TextSearch {
+                matches: vec![TextMatch {
+                    location: Location {
+                        path: "/p/src/main/resources/orders.sql.xml".into(),
+                        range: Range::new(Position::new(2, 13), Position::new(2, 27)),
+                    },
+                    line: "<sql id=\"app_order_list\">".into(),
+                }],
+                limit_hit: false,
+            })
+        });
+        // Caret in the middle of an already-closed id.
+        let text = "dao.findBySql(\"app_order_list\", params);";
+        let id_start = text.find("app_order_list").unwrap();
+        let doc = Document {
+            path: "/p/src/main/java/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: text.into(),
+        };
+        let items = Navigator::default().completion(&doc, position(text, id_start + 4), None);
+        assert_eq!(items.len(), 1);
+        let replace = items[0].replace.unwrap();
+        assert_eq!(replace.start, position(text, id_start));
+        assert_eq!(replace.end, position(text, id_start + "app_order_list".len()));
+    }
+
+    #[test]
+    fn xml_arrow_prefers_the_current_module() {
+        let _mock = MockHost::install();
+        let mut nav = Navigator::default();
+        // The same local sqlId is used in two modules; BTreeMap order would
+        // pick a-module's caller, the arrow must stay in z-module.
+        nav.index(&IndexDoc { path: "/p/a-module/src/main/java/OtherService.java".into(), text: JAVA.into(), symbols: vec![] });
+        nav.index(&IndexDoc { path: "/p/z-module/src/main/java/OrderService.java".into(), text: JAVA.into(), symbols: vec![] });
+        let doc = Document {
+            path: "/p/z-module/src/main/resources/orders.sql.xml".into(),
+            language: "xml".into(),
+            version: 0,
+            text: XML.into(),
+        };
+        let markers = nav.line_markers(&doc);
+        assert_eq!(markers.len(), 1);
+        let target = markers[0].target.as_ref().unwrap();
+        assert_eq!(target.path, "/p/z-module/src/main/java/OrderService.java");
     }
 
     #[test]
