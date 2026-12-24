@@ -302,6 +302,15 @@ fn sql_def_query(id: &str) -> TextQuery {
 // The plugin.
 // ---------------------------------------------------------------------------
 
+/// Directory names to skip during indexing: build output, VCS internals,
+/// dependency caches, and dist folders never contain source that matters
+/// for SqlToy sqlId resolution.
+const SKIP_DIRS: &[&str] = &["target", "build", "node_modules", ".git", "dist", "out"];
+
+fn should_skip_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|seg| SKIP_DIRS.contains(&seg))
+}
+
 #[derive(Default)]
 pub struct Navigator {
     /// project root → sqlId → (when looked up, its XML definition, if any).
@@ -310,6 +319,11 @@ pub struct Navigator {
     exists_index: BTreeMap<String, BTreeMap<String, (Instant, bool)>>,
     /// file path → sqlId references discovered during indexing (avoids search_text in line_markers).
     java_refs: BTreeMap<String, Vec<(String, Location)>>,
+    /// Indexing counters for periodic summary (avoid per-file INFO logging).
+    java_files: usize,
+    xml_files: usize,
+    total_refs: usize,
+    total_defs: usize,
 }
 
 impl Navigator {
@@ -325,7 +339,7 @@ impl Navigator {
         let found = project.search_text(&sql_def_query(id), MAX_XML_HITS).ok();
         let hit = found.and_then(|f| {
             host::log(
-                LogLevel::Info,
+                LogLevel::Debug,
                 &format!("sqltoy-navigator: def search for {id:?} → {} matches", f.matches.len()),
             );
             f.matches.into_iter().find_map(|m| {
@@ -338,7 +352,7 @@ impl Navigator {
             })
         });
         host::log(
-            LogLevel::Info,
+            LogLevel::Debug,
             &format!("sqltoy-navigator: def for {id:?} → {:?}", hit.as_ref().map(|l| &l.path)),
         );
         cache.insert(id.to_owned(), (Instant::now(), hit.clone()));
@@ -561,6 +575,10 @@ impl DocumentIndexer for Navigator {
     /// from Java files. The host answers Go to Definition, Ctrl/⌘-Click,
     /// Find Usages and Rename from this graph without calling the plugin.
     fn index(&mut self, doc: &IndexDoc) -> Edges {
+        // Skip build output, VCS internals, dependency caches.
+        if should_skip_path(&doc.path) {
+            return Edges::default();
+        }
         let mut edges = Edges::default();
         if doc.path.ends_with(".java") {
             let refs: Vec<(String, Location)> = parse_java(&doc.text)
@@ -575,29 +593,31 @@ impl DocumentIndexer for Navigator {
                 edges.references.push(Anchor { key, range: loc.range });
             }
             let count = refs.len();
-            if !refs.is_empty() {
-                let sample: Vec<_> = refs.iter().take(3).map(|(id, _)| id.clone()).collect();
-                host::log(LogLevel::Info, &format!("sqltoy-navigator: sample refs from {}: {:?}", doc.path, sample));
-            }
             self.java_refs.insert(doc.path.clone(), refs);
-            host::log(
-                LogLevel::Info,
-                &format!(
-                    "sqltoy-navigator: cached {} refs from {} (total files: {}, total refs: {})",
-                    count,
-                    doc.path,
-                    self.java_refs.len(),
-                    self.java_refs.values().map(|v| v.len()).sum::<usize>()
-                ),
-            );
+            self.java_files += 1;
+            self.total_refs += count;
+            // Milestone summary every 500 Java files, avoiding per-file spam.
+            if self.java_files % 500 == 0 {
+                host::log(
+                    LogLevel::Info,
+                    &format!(
+                        "sqltoy-navigator: indexed {} java files ({} refs) + {} xml files ({} defs) so far",
+                        self.java_files, self.total_refs, self.xml_files, self.total_defs,
+                    ),
+                );
+            }
         } else if is_sqltoy_xml(&doc.path, &doc.text) {
-            for d in parse_xml(&doc.text).defs {
+            let defs = parse_xml(&doc.text);
+            let n = defs.defs.len();
+            for d in defs.defs {
                 edges.definitions.push(Anchor { key: format!("{KEY_PREFIX}{}", d.name), range: d.range });
             }
+            self.xml_files += 1;
+            self.total_defs += n;
         }
         if !edges.definitions.is_empty() || !edges.references.is_empty() {
             host::log(
-                LogLevel::Info,
+                LogLevel::Debug,
                 &format!(
                     "sqltoy-navigator: indexed {} → {} defs, {} refs ({} markers)",
                     doc.path,
@@ -615,7 +635,7 @@ impl Providers for Navigator {
     /// Go to Definition on a sqlId string: its `<sql id>` in the XML.
     /// When the cursor is on an XML `<sql id>`, jump to a Java use site instead.
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        host::log(LogLevel::Info, &format!("sqltoy-navigator: definition called for {} at {:?}", doc.path, at));
+        host::log(LogLevel::Debug, &format!("sqltoy-navigator: definition called for {} at {:?}", doc.path, at));
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         if doc.path.ends_with(".sql.xml") && doc.text.contains("<sqltoy") {
             let defs = parse_xml(&doc.text).defs;
@@ -649,7 +669,7 @@ impl Providers for Navigator {
         // No host access here anymore: XML markers come from the indexer's
         // java_refs cache; nothing needs the project on this path.
         host::log(
-            LogLevel::Info,
+            LogLevel::Debug,
             &format!(
                 "sqltoy-navigator: line_markers called for {} (language: {}, len: {}, sqltoy: {}, ends: {})",
                 doc.path,
@@ -663,7 +683,7 @@ impl Providers for Navigator {
         if doc.path.ends_with(".sql.xml") && doc.text.contains("<sqltoy") {
             let defs = parse_xml(&doc.text).defs;
             host::log(
-                LogLevel::Info,
+                LogLevel::Debug,
                 &format!("sqltoy-navigator: XML markers for {} → {} defs", doc.path, defs.len()),
             );
             // Look up use sites from the refs the indexer already collected
@@ -685,7 +705,7 @@ impl Providers for Navigator {
                 });
             }
 
-            host::log(LogLevel::Info, &format!("sqltoy-navigator: returning {} markers for {}", out.len(), doc.path));
+            host::log(LogLevel::Debug, &format!("sqltoy-navigator: returning {} markers for {}", out.len(), doc.path));
         }
         out.sort_by_key(|m| m.line);
         out
@@ -767,7 +787,7 @@ impl openidea_plugin::diagnostics::DiagnosticsProvider for Navigator {
 
 impl Plugin for Navigator {
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        host::log(LogLevel::Info, &format!("sqltoy-navigator: command {id} invoked"));
+        host::log(LogLevel::Debug, &format!("sqltoy-navigator: command {id} invoked"));
         let result = if id == "goto-xml" {
             self.goto_xml(ctx)
         } else if id == "find-usages" {
@@ -775,7 +795,7 @@ impl Plugin for Navigator {
         } else {
             Err(Error::NotFound(format!("command {id}")))
         };
-        host::log(LogLevel::Info, &format!("sqltoy-navigator: command {id} → {:?}", result.as_ref().map(|r| r.is_some())));
+        host::log(LogLevel::Debug, &format!("sqltoy-navigator: command {id} → {:?}", result.as_ref().map(|r| r.is_some())));
         result
     }
 }
@@ -1158,5 +1178,51 @@ mod tests {
         let refs = parse_java(text);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].name, "app_order_list");
+    }
+
+    #[test]
+    fn skips_build_artifact_paths() {
+        let _mock = MockHost::install();
+        let mut nav = Navigator::default();
+        // Build artifacts and VCS internals are skipped entirely.
+        for skip in &[
+            "/p/target/classes/Foo.class",
+            "/p/build/out/Bar.java",
+            "/p/node_modules/baz/dist/qux.xml",
+            "/p/.git/hooks/pre-commit",
+            "/p/dist/bundle.js",
+            "/p/out/compiled.ts",
+        ] {
+            let edges = nav.index(&IndexDoc { path: (*skip).into(), text: JAVA.into(), symbols: vec![] });
+            assert!(edges.references.is_empty(), "should skip {skip}");
+            assert!(edges.definitions.is_empty(), "should skip {skip}");
+        }
+        // Counters stay at zero.
+        assert_eq!(nav.java_files, 0);
+        assert_eq!(nav.xml_files, 0);
+        assert_eq!(nav.total_refs, 0);
+        assert_eq!(nav.total_defs, 0);
+    }
+
+    #[test]
+    fn source_paths_are_not_skipped() {
+        let _mock = MockHost::install();
+        let mut nav = Navigator::default();
+        let edges = nav.index(&IndexDoc { path: "/p/src/main/java/Foo.java".into(), text: JAVA.into(), symbols: vec![] });
+        assert!(!edges.references.is_empty());
+        assert_eq!(nav.java_files, 1);
+    }
+
+    #[test]
+    fn index_counters_increment_across_files() {
+        let _mock = MockHost::install();
+        let mut nav = Navigator::default();
+        nav.index(&IndexDoc { path: "/p/Foo.java".into(), text: JAVA.into(), symbols: vec![] });
+        nav.index(&IndexDoc { path: "/p/Bar.java".into(), text: JAVA.into(), symbols: vec![] });
+        nav.index(&IndexDoc { path: "/p/orders.sql.xml".into(), text: XML.into(), symbols: vec![] });
+        assert_eq!(nav.java_files, 2);
+        assert_eq!(nav.xml_files, 1);
+        assert_eq!(nav.total_refs, 8);
+        assert_eq!(nav.total_defs, 1);
     }
 }

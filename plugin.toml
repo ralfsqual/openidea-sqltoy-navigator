@@ -1,10 +1,10 @@
 id = "ritsu.sqltoy-navigator"
 name = "SqlToy Navigator"
-version = "0.1.2"
+version = "0.1.3"
 description = "Jumps between Java sqlId strings (SqlToyLazyDao.findBySql & friends) and their XML <sql id> definitions in *.sql.xml files: Go to Definition, gutter arrows, sqlId completion, and an error when a referenced sqlId does not exist."
 authors = ["Ritsu"]
 license = "Apache-2.0"
-change-notes = "0.1.2 — completion inside an already-closed sqlId now replaces the whole id instead of only the typed prefix (accepting app_order_list mid-id no longer produced app_order_listorder_list); XML gutter arrows prefer call sites in the current module and project over the first cached ref, so multi-module apps keep their local sqlId. 0.1.1 — gutter arrows read the indexer's java_refs cache instead of a project-wide search (fixes the edit-path timeout); array initializers in DAO arguments no longer leak their string elements as sqlIds. 0.1.0 — first release."
+change-notes = "0.1.3 — indexing skips build output and VCS dirs (target/, build/, node_modules/, .git/, dist/, out/); per-file verbose logs downgraded from Info to Debug; milestone summary every 500 Java files replaces the old per-file flood (26907 → <20 Info lines per startup). 0.1.2 — completion inside an already-closed sqlId now replaces the whole id instead of only the typed prefix (accepting app_order_list mid-id no longer produced app_order_listorder_list); XML gutter arrows prefer call sites in the current module and project over the first cached ref, so multi-module apps keep their local sqlId. 0.1.1 — gutter arrows read the indexer's java_refs cache instead of a project-wide search (fixes the edit-path timeout); array initializers in DAO arguments no longer leak their string elements as sqlIds. 0.1.0 — first release."
 categories = ["frameworks"]
 engines.openidea = "^1.4"
 wasm = "dist/plugin.wasm"
