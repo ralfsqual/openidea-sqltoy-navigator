@@ -319,6 +319,9 @@ pub struct Navigator {
     exists_index: BTreeMap<String, BTreeMap<String, (Instant, bool)>>,
     /// file path → sqlId references discovered during indexing (avoids search_text in line_markers).
     java_refs: BTreeMap<String, Vec<(String, Location)>>,
+    /// `*.sql.xml` path → `<sql id>` definitions seen by the document
+    /// indexer. Exact and host-call-free; kept current by re-indexing.
+    xml_defs: BTreeMap<String, Vec<SqlDef>>,
     /// Indexing counters for periodic summary (avoid per-file INFO logging).
     java_files: usize,
     xml_files: usize,
@@ -327,9 +330,36 @@ pub struct Navigator {
 }
 
 impl Navigator {
-    /// The XML definition of `id`, via a host text search (cached per project).
-    fn xml_def_for(&mut self, project: &Project, id: &str) -> Option<Location> {
-        let root = project.root().ok()?;
+    /// A definition the document indexer has seen: exact, no TTL, no host
+    /// call. Prefers the module of `from` (multi-module apps repeat local
+    /// sqlIds), then the project root, then anywhere.
+    fn indexed_def(&self, id: &str, from: Option<&str>, root: Option<&str>) -> Option<Location> {
+        let module = from.and_then(module_key);
+        let mut same_project = None;
+        let mut anywhere = None;
+        for (path, defs) in &self.xml_defs {
+            let Some(d) = defs.iter().find(|d| d.name == id) else { continue };
+            let loc = Location { path: path.clone(), range: d.range };
+            if module.is_some() && module_key(path) == module {
+                return Some(loc);
+            }
+            if root.is_some_and(|r| path.starts_with(r)) {
+                same_project.get_or_insert(loc.clone());
+            }
+            anywhere.get_or_insert(loc);
+        }
+        same_project.or(anywhere)
+    }
+
+    /// The XML definition of `id`: the document index first (exact, no host
+    /// call), else a host text search (cached per project). The search is the
+    /// slow path and only runs for ids the indexer has not reported yet.
+    fn xml_def_for(&mut self, project: &Project, id: &str, from: Option<&str>) -> Option<Location> {
+        let root = project.root().ok();
+        if let Some(loc) = self.indexed_def(id, from, root.as_deref()) {
+            return Some(loc);
+        }
+        let root = root?;
         let cache = self.def_index.entry(root.clone()).or_default();
         if let Some((at, hit)) = cache.get(id)
             && at.elapsed() < CACHE_TTL
@@ -359,21 +389,37 @@ impl Navigator {
         hit
     }
 
-
-    /// Whether `id` has an XML definition (cached per project).
-    fn def_exists(&mut self, project: &Project, id: &str) -> bool {
-        let Ok(root) = project.root() else { return true };
-        if let Some((at, ok)) = self.exists_index.get(&root).and_then(|c| c.get(id))
-            && at.elapsed() < CACHE_TTL
-        {
-            return *ok;
-        }
-        let ok = self.xml_def_for(project, id).is_some();
-        self.exists_index
-            .entry(root)
-            .or_default()
-            .insert(id.to_owned(), (Instant::now(), ok));
-        ok
+    /// The subset of `ids` defined by a `<sql id>` in any `*.sql.xml` file,
+    /// using ONE batched regex search for the whole document. `None` when the
+    /// host search fails: callers must not report missing ids then.
+    fn search_defined(&mut self, project: &Project, ids: &[SqlIdRef]) -> Option<std::collections::BTreeSet<String>> {
+        let alternatives: Vec<String> = ids.iter().map(|r| regex_escape(&r.name)).collect();
+        let query = TextQuery {
+            pattern: format!(r#"<sql\s+id\s*=\s*["'](?:{})["']"#, alternatives.join("|")),
+            regex: true,
+            case_sensitive: true,
+            include: vec!["**/*.sql.xml".into()],
+            ..Default::default()
+        };
+        let limit = (ids.len() as u32).saturating_mul(MAX_XML_HITS).max(1);
+        let found = project.search_text(&query, limit).ok()?;
+        host::log(
+            LogLevel::Debug,
+            &format!(
+                "sqltoy-navigator: batched def search for {} ids → {} matches",
+                ids.len(),
+                found.matches.len()
+            ),
+        );
+        let wanted: std::collections::BTreeSet<&str> = ids.iter().map(|r| r.name.as_str()).collect();
+        Some(
+            found
+                .matches
+                .iter()
+                .filter_map(|m| extract_xml_id(&m.line))
+                .filter(|id| wanted.contains(id.as_str()))
+                .collect(),
+        )
     }
 
     /// The reference under the caret, if any.
@@ -609,11 +655,15 @@ impl DocumentIndexer for Navigator {
         } else if is_sqltoy_xml(&doc.path, &doc.text) {
             let defs = parse_xml(&doc.text);
             let n = defs.defs.len();
-            for d in defs.defs {
+            for d in &defs.defs {
                 edges.definitions.push(Anchor { key: format!("{KEY_PREFIX}{}", d.name), range: d.range });
             }
+            self.xml_defs.insert(doc.path.clone(), defs.defs);
             self.xml_files += 1;
             self.total_defs += n;
+        } else if doc.path.ends_with(".xml") {
+            // A file that stopped being a SqlToy XML must not stay in the map.
+            self.xml_defs.remove(&doc.path);
         }
         if !edges.definitions.is_empty() || !edges.references.is_empty() {
             host::log(
@@ -640,6 +690,12 @@ impl Providers for Navigator {
         if doc.path.ends_with(".sql.xml") && doc.text.contains("<sqltoy") {
             let defs = parse_xml(&doc.text).defs;
             let Some(d) = defs.iter().find(|d| contains(d.range, at)) else { return Vec::new() };
+            // The indexer's java_refs cover the common case without a host
+            // search (which can blow the 500 ms edit-path budget).
+            let root = project.root().ok();
+            if let Some(loc) = self.cached_ref(&doc.path, root.as_deref(), &d.name) {
+                return vec![loc];
+            }
             // Module first (fast), then project-wide as a fallback. The
             // pattern anchors on a `…BySql(` call so unrelated string
             // literals with the same text never match.
@@ -660,7 +716,7 @@ impl Providers for Navigator {
             return Vec::new();
         }
         let Some(r) = Self::ref_at(doc, at) else { return Vec::new() };
-        self.xml_def_for(&project, &r.name).into_iter().collect()
+        self.xml_def_for(&project, &r.name, Some(&doc.path)).into_iter().collect()
     }
 
     /// Gutter arrows: on a Java reference, to its XML definition; on an XML
@@ -718,21 +774,29 @@ impl Providers for Navigator {
             return Vec::new();
         }
         let Some((typed, replace_end)) = Self::typed_in_call(doc, at) else { return Vec::new() };
-        let Some(project) = project_of(&doc.path) else { return Vec::new() };
-        let query = TextQuery {
-            pattern: r#"<sql\s+id\s*=\s*["'][^"']+["']"#.to_owned(),
-            regex: true,
-            case_sensitive: true,
-            include: vec!["**/*.sql.xml".into()],
-            ..Default::default()
+        let root = project_of(&doc.path).and_then(|p| p.root().ok());
+        let mut ids: Vec<String> = if self.xml_defs.is_empty() {
+            // Before the first index pass has seen any XML, ask the host.
+            let Some(project) = project_of(&doc.path) else { return Vec::new() };
+            let query = TextQuery {
+                pattern: r#"<sql\s+id\s*=\s*["'][^"']+["']"#.to_owned(),
+                regex: true,
+                case_sensitive: true,
+                include: vec!["**/*.sql.xml".into()],
+                ..Default::default()
+            };
+            let Ok(found) = project.search_text(&query, MAX_COMPLETIONS) else { return Vec::new() };
+            found.matches.iter().filter_map(|m| extract_xml_id(&m.line)).collect()
+        } else {
+            // Every definition the indexer has seen — no host search, no
+            // MAX_COMPLETIONS truncation on large projects.
+            self.xml_defs
+                .iter()
+                .filter(|(path, _)| root.as_deref().is_none_or(|r| path.starts_with(r)))
+                .flat_map(|(_, defs)| defs.iter().map(|d| d.name.clone()))
+                .collect()
         };
-        let Ok(found) = project.search_text(&query, MAX_COMPLETIONS) else { return Vec::new() };
-        let mut ids: Vec<String> = found
-            .matches
-            .iter()
-            .filter_map(|m| extract_xml_id(&m.line))
-            .filter(|id| id.starts_with(&typed))
-            .collect();
+        ids.retain(|id| id.starts_with(&typed));
         ids.sort();
         ids.dedup();
         let start = Position::new(at.line, at.character - typed.encode_utf16().count() as u32);
@@ -764,24 +828,55 @@ impl openidea_plugin::diagnostics::DiagnosticsProvider for Navigator {
             return Vec::new();
         }
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
+        let Ok(root) = project.root() else { return Vec::new() };
         let mut seen = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
+        let mut missing: Vec<SqlIdRef> = Vec::new();
+        let mut unverified: Vec<SqlIdRef> = Vec::new();
         for r in parse_java(&doc.text) {
             if !seen.insert(r.name.clone()) {
                 continue;
             }
-            if !self.def_exists(&project, &r.name) {
-                out.push(Diagnostic::new(
+            if self.indexed_def(&r.name, Some(&doc.path), Some(&root)).is_some() {
+                continue;
+            }
+            match self.exists_index.get(&root).and_then(|c| c.get(&r.name)) {
+                Some((at, true)) if at.elapsed() < CACHE_TTL => {}
+                Some((at, false)) if at.elapsed() < CACHE_TTL => missing.push(r),
+                _ => unverified.push(r),
+            }
+        }
+        // Ids the document index has not seen yet (index pass still running,
+        // or truly missing) get ONE host search for the whole document — not
+        // one per id: N sequential searches over the project blew the 500 ms
+        // edit-path budget on large multi-module projects and the host
+        // restarted the plugin as "crashed".
+        if !unverified.is_empty()
+            && let Some(found) = self.search_defined(&project, &unverified)
+        {
+            let cache = self.exists_index.entry(root).or_default();
+            let now = Instant::now();
+            for r in unverified {
+                let ok = found.contains(&r.name);
+                cache.insert(r.name.clone(), (now, ok));
+                if !ok {
+                    missing.push(r);
+                }
+            }
+        }
+        missing.sort_by_key(|r| (r.range.start.line, r.range.start.character));
+        missing
+            .into_iter()
+            .map(|r| {
+                Diagnostic::new(
                     r.range,
                     Severity::Error,
                     format!(
                         "SqlToy sqlId \"{}\" is not defined in any *.sql.xml file",
                         r.name
                     ),
-                ));
-            }
-        }
-        out
+                )
+            })
+            .collect()
     }
 }
 
@@ -823,7 +918,7 @@ impl Navigator {
             return Err(Error::Failed("The caret is not on a sqlId string".into()));
         };
         let Some(project) = project_of(&doc.path) else { return Err(Error::Failed("No project".into())) };
-        match self.xml_def_for(&project, &r.name) {
+        match self.xml_def_for(&project, &r.name, Some(&doc.path)) {
             Some(loc) => {
                 host::open_location(&loc.path, loc.range.start.line, loc.range.start.character)
                     .map_err(|e| Error::Failed(format!("Open failed: {e:?}")))?;
@@ -847,7 +942,7 @@ impl Navigator {
                 return Err(Error::Failed("The caret is not on a sqlId string".into()));
             };
             let Some(project) = project_of(&doc.path) else { return Err(Error::Failed("No project".into())) };
-            match self.xml_def_for(&project, &r.name) {
+            match self.xml_def_for(&project, &r.name, Some(&doc.path)) {
                 Some(loc) => {
                     host::open_location(&loc.path, loc.range.start.line, loc.range.start.character)
                         .map_err(|e| Error::Failed(format!("Open failed: {e:?}")))?;
@@ -1224,5 +1319,143 @@ mod tests {
         assert_eq!(nav.xml_files, 1);
         assert_eq!(nav.total_refs, 8);
         assert_eq!(nav.total_defs, 1);
+    }
+
+    #[test]
+    fn indexed_def_prefers_the_source_module() {
+        let _mock = MockHost::install();
+        let mut nav = Navigator::default();
+        nav.index(&IndexDoc {
+            path: "/p/a-module/src/main/resources/orders.sql.xml".into(),
+            text: XML.into(),
+            symbols: vec![],
+        });
+        nav.index(&IndexDoc {
+            path: "/p/z-module/src/main/resources/orders.sql.xml".into(),
+            text: XML.into(),
+            symbols: vec![],
+        });
+        let hit = nav
+            .indexed_def(
+                "app_order_list",
+                Some("/p/z-module/src/main/java/OrderService.java"),
+                Some("/p"),
+            )
+            .unwrap();
+        assert_eq!(hit.path, "/p/z-module/src/main/resources/orders.sql.xml");
+    }
+
+    #[test]
+    fn index_forgets_xml_that_is_no_longer_sqltoy() {
+        let _mock = MockHost::install();
+        let mut nav = Navigator::default();
+        let path = "/p/orders.sql.xml";
+        nav.index(&IndexDoc { path: path.into(), text: XML.into(), symbols: vec![] });
+        assert!(nav.indexed_def("app_order_list", None, None).is_some());
+        let edges = nav.index(&IndexDoc { path: path.into(), text: "<root/>".into(), symbols: vec![] });
+        assert!(edges.definitions.is_empty());
+        assert!(nav.indexed_def("app_order_list", None, None).is_none());
+    }
+
+    #[test]
+    fn diagnostics_use_indexed_defs_without_search() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.on_search(|_, _| panic!("search must not run"));
+        let mut nav = Navigator::default();
+        nav.index(&IndexDoc {
+            path: "/p/mod/src/main/resources/orders.sql.xml".into(),
+            text: XML.into(),
+            symbols: vec![],
+        });
+        let doc = Document {
+            path: "/p/mod/src/main/java/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: "dao.findBySql(\"app_order_list\", params);".into(),
+        };
+        let diags = openidea_plugin::diagnostics::DiagnosticsProvider::diagnostics(&mut nav, &doc);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn diagnostics_batch_unknown_ids_into_one_search() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let c2 = calls.clone();
+        mock.on_search(move |q, _| {
+            c2.set(c2.get() + 1);
+            // One batched query must mention every unverified id.
+            for id in ["app_order_list", "missing_id", "app_order_delete"] {
+                assert!(q.pattern.contains(id), "{} missing from {}", id, q.pattern);
+            }
+            Ok(TextSearch {
+                matches: vec![TextMatch {
+                    location: Location {
+                        path: "/p/mod/src/main/resources/orders.sql.xml".into(),
+                        range: Range::new(Position::new(2, 13), Position::new(2, 27)),
+                    },
+                    line: "<sql id=\"app_order_list\">".into(),
+                }],
+                limit_hit: false,
+            })
+        });
+        let mut nav = Navigator::default();
+        let doc = Document {
+            path: "/p/mod/src/main/java/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: JAVA.into(),
+        };
+        let diags = openidea_plugin::diagnostics::DiagnosticsProvider::diagnostics(&mut nav, &doc);
+        // Three unique ids, ONE search — not one per id.
+        assert_eq!(calls.get(), 1);
+        let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().any(|m| m.contains("missing_id")));
+        assert!(msgs.iter().any(|m| m.contains("app_order_delete")));
+        // The 30 s cache answers a repeat call without another search.
+        let _ = openidea_plugin::diagnostics::DiagnosticsProvider::diagnostics(&mut nav, &doc);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn diagnostics_report_nothing_when_the_batch_search_fails() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.on_search(|_, _| Err(Error::Failed("search failed".into())));
+        let mut nav = Navigator::default();
+        let doc = Document {
+            path: "/p/mod/src/main/java/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: JAVA.into(),
+        };
+        let diags = openidea_plugin::diagnostics::DiagnosticsProvider::diagnostics(&mut nav, &doc);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn completion_serves_ids_from_indexer_without_search() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.on_search(|_, _| panic!("search must not run"));
+        let mut nav = Navigator::default();
+        nav.index(&IndexDoc {
+            path: "/p/mod/src/main/resources/orders.sql.xml".into(),
+            text: XML.into(),
+            symbols: vec![],
+        });
+        let text = "dao.findBySql(\"app_\", params);";
+        let doc = Document {
+            path: "/p/mod/src/main/java/OrderService.java".into(),
+            language: "java".into(),
+            version: 0,
+            text: text.into(),
+        };
+        let at = position(text, text.find("app_").unwrap() + "app_".len());
+        let items = nav.completion(&doc, at, None);
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["app_order_list"]);
     }
 }
